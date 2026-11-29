@@ -1,0 +1,39 @@
+# Loki 单机最小配置（对象存储 SeaweedFS S3，30d 保留——2026-11-17 由 filesystem 切对象存储）
+# 凭证经 -config.expand-env=true 展开 ${S3_ACCESS_KEY}/${S3_SECRET_KEY}
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+
+common:
+  path_prefix: /loki
+  storage:
+    s3:
+      endpoint: seaweed:8333
+      insecure: true
+      s3forcepathstyle: true     # SeaweedFS S3 网关必须 path-style
+      bucketnames: loki-logs     # Loki 3.x：桶名在 common.storage.s3 下（chunks 与索引同桶，单机无需分桶）
+      access_key_id: ${S3_ACCESS_KEY}
+      secret_access_key: ${S3_SECRET_KEY}
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2020-10-24
+      store: tsdb
+      object_store: s3
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  retention_period: 720h   # 30d
+
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: s3   # 随对象存储切 s3（原 filesystem）

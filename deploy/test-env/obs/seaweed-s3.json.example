@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "relaygate",
+      "credentials": [{ "accessKey": "relaygate", "secretKey": "CHANGE_ME_SECRET" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

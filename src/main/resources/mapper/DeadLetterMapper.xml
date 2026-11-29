@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.relaygate.db.mapper.DeadLetterMapper">
+
+    <!-- 结果列映射：显式列名（禁 SELECT *） -->
+    <resultMap id="deadLetterResultMap" type="com.relaygate.db.entity.DeadLetterEntity">
+        <id column="id" property="id"/>                          <!-- 主键 -->
+        <result column="bot_key" property="botKey"/>              <!-- 所属 bot -->
+        <result column="msg_id" property="msgId"/>                <!-- 企微原始 msgid -->
+        <result column="message_id" property="messageId"/>        <!-- relay 投递ID -->
+        <result column="payload" property="payload"/>            <!-- 全文 JSONB（String 直读） -->
+        <result column="fail_reason" property="failReason"/>      <!-- 失败原因 -->
+        <result column="retry_count" property="retryCount"/>      <!-- 重试次数 -->
+        <result column="status" property="status"/>               <!-- 状态码值 -->
+        <result column="created_at" property="createdAt"/>        <!-- 进入死信时间 -->
+        <result column="replayed_at" property="replayedAt"/>      <!-- 重放时间 -->
+    </resultMap>
+
+    <!-- SQL 片段：全量显式列 -->
+    <sql id="allColumns">
+        id, bot_key, msg_id, message_id, payload, fail_reason, retry_count, status, created_at, replayed_at
+    </sql>
+
+    <!-- 归档：msgid 唯一约束冲突忽略，防「PG 成功、stream 删除前崩溃」重复搬运 -->
+    <insert id="insertOnConflictIgnore" parameterType="com.relaygate.db.entity.DeadLetterEntity">
+        INSERT INTO dead_letter
+            (bot_key, msg_id, message_id, payload, fail_reason, retry_count, status)
+        VALUES
+            (#{botKey}, #{msgId}, #{messageId},
+             #{payload}::jsonb,                                   <!-- String 绑定显式转 jsonb -->
+             #{failReason}, #{retryCount}, #{status})
+        ON CONFLICT (msg_id) DO NOTHING
+    </insert>
+
+    <!-- 回炉（v2.22 裁定一 A）：重放后再失败——同 msgid 行已存在且 status=replayed 时翻回 pending
+         并回写最新失败信息。WHERE 守卫只翻真烧行：新失败走 INSERT、崩溃窗重复搬运行本就 pending
+         零命中，insertOnConflictIgnore 的 DO NOTHING 幂等原语义不动；replayed_at 保留
+         =最后一次重放时间（取证），不随回炉清除 -->
+    <update id="requeueIfReplayed" parameterType="com.relaygate.db.entity.DeadLetterEntity">
+        UPDATE dead_letter
+        SET status = #{status},
+            fail_reason = #{failReason},
+            retry_count = #{retryCount}
+        WHERE msg_id = #{msgId}
+          AND status = 'replayed'
+    </update>
+
+    <!-- 条件计数：动态拼接仅绑定值，无列名拼接 -->
+    <select id="countBy" resultType="long">
+        SELECT COUNT(*)
+        FROM dead_letter
+        <where>
+            <if test="botKey != null and botKey != ''">AND bot_key = #{botKey}</if>
+            <if test="status != null and status != ''">AND status = #{status}</if>
+        </where>
+    </select>
+
+    <!-- 分页查询：排序列白名单以 <choose> 硬枚举 -->
+    <select id="selectPage" resultMap="deadLetterResultMap">
+        SELECT <include refid="allColumns"/>
+        FROM dead_letter
+        <where>
+            <if test="botKey != null and botKey != ''">AND bot_key = #{botKey}</if>
+            <if test="status != null and status != ''">AND status = #{status}</if>
+        </where>
+        <choose>
+            <when test="orderBy == 'id'">ORDER BY id DESC</when>
+            <when test="orderBy == 'created_at'">ORDER BY created_at DESC</when>
+            <otherwise>ORDER BY id DESC</otherwise>
+        </choose>
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <!-- 按状态查（重放取数）：id 升序保证重放顺序与进入死信顺序一致；botKey 过滤下推 SQL -->
+    <select id="selectByStatus" resultMap="deadLetterResultMap">
+        SELECT <include refid="allColumns"/>
+        FROM dead_letter
+        WHERE status = #{status}
+        <if test="botKey != null and botKey != ''">AND bot_key = #{botKey}</if>
+        ORDER BY id
+        LIMIT #{limit}
+    </select>
+
+    <!-- 标记已重放：仅 pending → replayed 单向，重放幂等由 XADD 侧 delivered 键兜底 -->
+    <update id="markReplayed">
+        UPDATE dead_letter
+        SET status = 'replayed', replayed_at = #{replayedAt}
+        WHERE id = #{id}
+    </update>
+</mapper>

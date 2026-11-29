@@ -1,0 +1,79 @@
+# ===================================================================
+# local：本地开发环境
+# 本机不装中间件——用 deploy/test-env/ 的 docker-compose 起一套（最小集即可），
+# 或指向任意可达的 PG / Redis / ES 实例
+#   · PG    = compose 最小集的 relaygate 库（宿主映射 35432；Flyway 首次启动自动迁移）
+#   · Redis = compose 哨兵栈的主节点直连（见下"为什么不是 sentinel"）
+# 凭证经 ${ENV} 注入：先 `source .env`（仓库根，已 gitignore）再启动
+# ===================================================================
+
+server:
+  port: 7777               # 本地端口与容器 8080 区分，避免与本机常见服务冲突
+
+spring:
+  datasource:
+    # deploy/test-env/docker-compose.yml（最小集）的 PG：宿主映射 35432
+    # 表结构由 Flyway 首次启动自动迁移（bot_config / dead_letter）
+    url: jdbc:postgresql://127.0.0.1:35432/relaygate
+    username: ${RELAY_PG_USERNAME:relaygate_app}
+    password: ${RELAY_PG_PASSWORD:}
+    hikari:
+      maximum-pool-size: 5    # 本地小池即可（DB 不在消息主链）
+  data:
+    redis:
+      # 为什么不是 sentinel：compose 哨兵通告的是 Docker 内部名（redis-master:6379），
+      # 宿主机解析不到（地址域问题）。日常联调直连映射出来的主节点，功能全量可用，
+      # 仅放弃本地感知故障转移——哨兵切换验证属于 relay 容器化进 compose 网络的专项
+      # （见 deploy/test-env/README.md）。
+      host: 127.0.0.1
+      port: 36380              # relaygate-redis-master 容器映射端口
+      password: ${RELAY_REDIS_PASSWORD:}
+
+logging:
+  level:
+    com.relaygate: DEBUG
+    org.springframework.data.redis: WARN
+
+relay:
+  wal:
+    dir: ./data/wal           # 本地相对路径；生产必须换 PVC
+  archive:
+    dir: ./data/archive       # 本地相对路径（同 WAL 卷）
+    es-url: http://127.0.0.1:39200   # compose 全量集的 ES 宿主映射端口
+  audit:
+    dir: ./data/audit
+  longconn:
+    ws-url: ws://127.0.0.1:9101   # 本地联调连 tools/mock_wecom_ws.py；连真实企微时改回 wss://openws.work.weixin.qq.com
+  # 本地联调种子 bot（占位凭证，勿用于真实企业；正式环境凭证为 enc:v1: AES-GCM 密文）
+  # 首次启动 PG 表空时自动播种；凭证与 tools/mock_agent、run_e2e 的 demo 口径对齐
+  bots:
+    - bot-key: demo-smart
+      type: smart
+      corp-id: ww_demo_corp
+      token: demo-token
+      aes-key: "0000000000000000000000000000000000000000000"
+      agent-base-url: http://127.0.0.1:9001
+      agent-api-key: demo-agent-key
+      allowed-msg-types: [text]
+      streaming: true
+    - bot-key: demo-longconn
+      type: smart
+      corp-id: ww_demo_corp
+      connection-mode: longconn        # 长连接模式：连 mock_agent_ws.py 或真实企微后台
+      ws-bot-id: demo-ws-bot
+      ws-secret: demo-ws-secret
+      agent-base-url: http://127.0.0.1:9001
+      agent-api-key: demo-agent-key
+      allowed-msg-types: [text]
+      streaming: true
+    - bot-key: demo-app
+      type: app
+      corp-id: ww_demo_corp
+      agent-id: "1000002"
+      token: demo-app-token
+      aes-key: "0000000000000000000000000000000000000000000"
+      secret: demo-secret
+      agent-base-url: http://127.0.0.1:9001
+      agent-api-key: demo-agent-key
+      allowed-msg-types: [text]
+      streaming: false

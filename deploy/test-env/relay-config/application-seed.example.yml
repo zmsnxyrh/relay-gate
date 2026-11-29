@@ -1,0 +1,28 @@
+# relay 种子 bot 配置（测试环境示例；SPRING_CONFIG_ADDITIONAL_LOCATION 挂载为 /app/seed/）
+# 凭证为明文直通（本地联调占位口径）；换成正式凭证时改为 enc:v1: 密文 + .env 的 RELAY_MASTER_KEY
+relay:
+  bots:
+    - bot-key: demo-smart
+      type: smart
+      corp-id: ww_demo_corp
+      token: demo-token
+      aes-key: "0000000000000000000000000000000000000000000"
+      agent-base-url: http://<开发机IP>:9001   # mock_agent 在开发机上跑
+      agent-api-key: demo-agent-key
+      allowed-msg-types: [text]
+      streaming: true
+
+    - bot-key: demo-app
+      type: app
+      corp-id: ww_demo_corp
+      agent-id: "1000002"
+      token: demo-app-token
+      aes-key: "0000000000000000000000000000000000000000000"
+      secret: demo-secret
+      agent-base-url: http://<开发机IP>:9001
+      agent-api-key: demo-agent-key
+      allowed-msg-types: [text]
+      streaming: false
+      webhook-url: https://example.com/webhook/placeholder
+      chat-targets:
+        oc_demo_chat: https://example.com/webhook/placeholder

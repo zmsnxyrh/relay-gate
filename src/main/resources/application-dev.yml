@@ -1,0 +1,34 @@
+# ===================================================================
+# dev：开发联调环境（K8s 集群内部署，中间件=集群内 Service 短名）
+# 凭证一律经 K8s Secret → 环境变量注入（RELAY_*），本文件不落任何明文凭证
+# ===================================================================
+
+server:
+  port: 8080               # 容器统一口径（k8s 模板/探针均为 8080；仅 local 用 7777）
+
+spring:
+  datasource:
+    url: jdbc:postgresql://relay-pg:5432/relaygate   # 集群内 Service 短名
+    username: ${RELAY_PG_USERNAME:}
+    password: ${RELAY_PG_PASSWORD:}
+    hikari:
+      maximum-pool-size: 8
+  data:
+    redis:
+      # 哨兵形态（Redis Sentinel ×3）
+      # WAIT 1 = 真副本真确认（wait-replicas 保持默认 1）
+      password: ${RELAY_REDIS_PASSWORD:}   # 数据节点口令（哨兵本身无口令）
+      sentinel:
+        master: relay-main
+        nodes: sentinel-0.sentinel-hs:26379,sentinel-1.sentinel-hs:26379,sentinel-2.sentinel-hs:26379
+
+logging:
+  level:
+    com.relaygate: INFO
+
+relay:
+  wal:
+    dir: ./data/wal
+  audit:
+    dir: ./data/audit
+  bots: []   # bot 清单经管理台/种子 yaml 配置（凭证走 ${ENV}）

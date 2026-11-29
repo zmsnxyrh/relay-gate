@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <!-- 运行日志：控制台（K8s stdout，Promtail 统一采集） -->
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <!-- messageId 由消费线程（StreamConsumer.handle）写入 MDC：回调线程靠 traceId、
+                 投递线程靠 messageId 关联全链路日志 -->
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [%X{traceId:-}][%X{messageId:-}] %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- 审计日志：独立 JSONL 滚动文件（AUDIT logger 专用，与运行日志隔离；目录经 AUDIT_DIR 环境变量
+         与 relay.audit.dir 对齐——Spring 属性在 logback 里用 springProperty 桥接） -->
+    <springProperty scope="context" name="AUDIT_DIR" source="relay.audit.dir" defaultValue="./data/audit"/>
+
+    <!-- 内容归档：独立 JSONL 滚动文件，按天+100MB，保留 7d（对齐搬运滞后）；
+         ARCHIVE logger 专用，additivity=false 防混入运行日志；事件单行 JSON 不加装饰 -->
+    <springProperty scope="context" name="ARCHIVE_DIR" source="relay.archive.dir" defaultValue="./data/archive"/>
+
+    <appender name="ARCHIVE_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${ARCHIVE_DIR}/archive.jsonl</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${ARCHIVE_DIR}/archive.%d{yyyy-MM-dd}.%i.jsonl</fileNamePattern>
+            <maxFileSize>100MB</maxFileSize>
+            <maxHistory>7</maxHistory>
+            <totalSizeCap>10GB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>%msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="ARCHIVE" level="INFO" additivity="false">
+        <appender-ref ref="ARCHIVE_FILE"/>
+    </logger>
+
+    <appender name="AUDIT_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${AUDIT_DIR}/audit.jsonl</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <!-- 按天 + 100MB 滚动，保留 30 天（对齐 Loki 保留期） -->
+            <fileNamePattern>${AUDIT_DIR}/audit.%d{yyyy-MM-dd}.%i.jsonl</fileNamePattern>
+            <maxFileSize>100MB</maxFileSize>
+            <maxHistory>30</maxHistory>
+            <totalSizeCap>10GB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <!-- 事件本体已是单行 JSON，直接落盘不加装饰 -->
+            <pattern>%msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- 审计独立通道：additivity=false 防止审计 JSON 混入运行日志 -->
+    <logger name="AUDIT" level="INFO" additivity="false">
+        <appender-ref ref="AUDIT_FILE"/>
+    </logger>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>

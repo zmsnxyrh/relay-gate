@@ -1,0 +1,15 @@
+# Alertmanager 最小配置：当前仅落日志（name-only receiver 合法），
+# 接企业微信告警机器人时替换为 webhook_configs（url 指向机器人 webhook）
+route:
+  receiver: ops-log
+  group_by: [alertname]
+  group_wait: 10s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: ops-log
+    # 示例（启用时取消注释并替换 url）：
+    # webhook_configs:
+    #   - url: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<机器人key>
+    #     send_resolved: true

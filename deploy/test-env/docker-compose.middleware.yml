@@ -1,0 +1,246 @@
+# ===================================================================
+# relay-gate 测试环境 · 中间件集（全量集去掉 pg/relay；可与其他业务并存于同一 Docker 主机）
+# 覆盖：PG16 + Redis 哨兵六件套(AOF always/noeviction) + relay 本体
+#       + 观测自建栈(Prometheus/Alertmanager/Grafana + Loki/Promtail)
+# relay 容器化的两个原因：
+#   1) Promtail 必须与审计文件同机（挂载 /data 卷采集）
+#   2) 哨兵以 Docker 服务名通告主节点，relay 须在同网络内寻址
+# 用法：
+#   mvn clean package -DskipTests   # 开发机打包
+#   cp target/relay-gate-*.jar relay/app.jar
+#   cp relay-config/application-seed.example.yml relay-config/application-seed.yml
+#   cp .env.example .env && vim .env
+#   docker compose -f docker-compose.full.yml up -d
+# ===================================================================
+x-redis-common: &redis-common
+  image: redis:7
+  restart: unless-stopped
+
+services:
+  # ---------------- 消息主链 ----------------
+
+  redis-master:
+    <<: *redis-common
+    container_name: relaygate-redis-master
+    # noeviction + AOF always：对齐生产红线口径（副本见下）
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?请在 .env 设置}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    ports:
+      - "36380:6379"
+    volumes:
+      - redis-master-data:/data
+
+  redis-replica-1:
+    <<: *redis-common
+    container_name: relaygate-redis-replica-1
+    command: >
+      redis-server
+      --replicaof redis-master 6379
+      --masterauth ${REDIS_PASSWORD}
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    depends_on: [redis-master]
+    volumes:
+      - redis-replica1-data:/data
+
+  redis-replica-2:
+    <<: *redis-common
+    container_name: relaygate-redis-replica-2
+    command: >
+      redis-server
+      --replicaof redis-master 6379
+      --masterauth ${REDIS_PASSWORD}
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    depends_on: [redis-master]
+    volumes:
+      - redis-replica2-data:/data
+
+  sentinel-1:
+    <<: *redis-common
+    container_name: relaygate-sentinel-1
+    depends_on: [redis-master]
+    entrypoint: ["sh", "-c"]
+    command: >
+      'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment: {REDIS_PASSWORD: "${REDIS_PASSWORD}"}
+    ports: ["36381:26379"]
+
+  sentinel-2:
+    <<: *redis-common
+    container_name: relaygate-sentinel-2
+    depends_on: [redis-master]
+    entrypoint: ["sh", "-c"]
+    command: >
+      'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment: {REDIS_PASSWORD: "${REDIS_PASSWORD}"}
+    ports: ["36382:26379"]
+
+  sentinel-3:
+    <<: *redis-common
+    container_name: relaygate-sentinel-3
+    depends_on: [redis-master]
+    entrypoint: ["sh", "-c"]
+    command: >
+      'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment: {REDIS_PASSWORD: "${REDIS_PASSWORD}"}
+    ports: ["36383:26379"]
+
+
+  # ---------------- 观测自建栈 ----------------
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.69.0
+    container_name: relaygate-redis-exporter
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: relaygate-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./obs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./obs/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - prom-data:/prometheus
+    ports:
+      - "39090:9090"
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: relaygate-alertmanager
+    volumes:
+      - ./obs/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "39093:9093"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: relaygate-grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - ./obs/grafana-provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./obs/grafana-provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./obs/grafana-dashboards:/var/lib/grafana/dashboards:ro   # relay-overview 等业务面板（JSON 进 git）
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "33000:3000"
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.3.2
+    container_name: relaygate-loki
+    # -config.expand-env：展开配置内 ${S3_*} 凭证（Loki 原生不做 env 替换，须开此旗标）
+    command: -config.file=/etc/loki/loki-config.yml -config.expand-env=true
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+    depends_on:
+      seaweed-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./obs/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki        # 仅剩 path_prefix 工作目录（ingester WAL/compactor 临时态）；chunks/索引在 SeaweedFS
+    ports:
+      - "33100:3100"
+    restart: unless-stopped
+
+  promtail:
+    image: grafana/promtail:3.3.2
+    container_name: relaygate-promtail
+    command: -config.file=/etc/promtail/promtail-config.yml
+    volumes:
+      - ./obs/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      - relay-data:/data:ro          # 与 relay 同卷：采集审计 JSONL
+    restart: unless-stopped
+
+  # ---------------- 对象存储（SeaweedFS S3，2026-11-17：MinIO 社区版归档+Hub 匿名限流改选） ----------------
+  # 镜像为服务器本地构建（registry 拉取不可达）：seaweed/Dockerfile + weed 二进制 → seaweedfs/local:<ver>
+  seaweed:
+    image: seaweedfs/local:4.54
+    container_name: relaygate-seaweed
+    # 注意：镜像 ENTRYPOINT 已是 weed，command 从子命令起写（曾因重复 weed 前缀崩溃）
+    command: >
+      server
+      -dir=/data
+      -ip=seaweed
+      -master.volumeSizeLimitMB=2048
+      -s3
+      -s3.port=8333
+      -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "39000:8333"                # S3 API（Loki chunks/索引 + 未来 ES 快照）
+      - "39002:9333"                # master 状态页（浏览器可看卷/容量，无鉴权仅内网观测）
+    volumes:
+      - seaweed-data:/data
+      - ./obs/seaweed-s3.json:/etc/seaweedfs/s3.json:ro   # 由 .example 经 .env 密钥部署时生成（凭证禁进 git）
+    restart: unless-stopped
+
+  # 桶初始化（一次性）：等 master 就绪后建桶，Loki 依赖其成功退出
+  seaweed-init:
+    image: seaweedfs/local:4.54
+    container_name: relaygate-seaweed-init
+    depends_on: [seaweed]
+    entrypoint: >
+      sh -c "
+        until wget -q -O /dev/null http://seaweed:9333/cluster/status 2>/dev/null; do sleep 2; done;
+        echo 's3.bucket.create -name loki-logs' | weed shell -master=seaweed:9333;
+        echo 's3.bucket.create -name es-snapshots' | weed shell -master=seaweed:9333;
+        echo 'seaweed buckets ready: loki-logs, es-snapshots'
+      "
+    restart: "no"
+
+  # ---------------- 内容归档检索（v2.7 决策 #20：ES 8.17 + Kibana，2026-11-17 用户拍板立即部署） ----------------
+  elasticsearch:
+    image: relay-es:8.17.0-ik        # 服务器本地构建（es/Dockerfile + IK zip；基底 docker.elastic.co 匿名可拉）
+    container_name: relaygate-elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"   # 内网测试关安全；生产开启
+      # 2026-11-20 压测事故修正：2g 堆无容器限额 → 内核 OOM-killer 循环杀 ES 且拖垮共享 VM（S1 报告发现#1）
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    mem_limit: 2.5g                   # 堆 1g + off-heap 余量；容器封顶防级联（归档小文档 1g 堆足够）
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    ports:
+      - "39200:9200"
+    restart: unless-stopped
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.17.0
+    container_name: relaygate-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      I18N_LOCALE: zh-CN              # 界面中文（对齐"看得懂"目标）
+    ports:
+      - "39201:5601"
+    depends_on: [elasticsearch]
+    restart: unless-stopped
+
+volumes:
+  redis-master-data:
+  redis-replica1-data:
+  redis-replica2-data:
+  relay-data:
+  prom-data:
+  grafana-data:
+  loki-data:
+  seaweed-data:
+  es-data:

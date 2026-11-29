@@ -1,0 +1,26 @@
+# Grafana 数据源自动置备（Prometheus 默认 + Loki 查审计；uid 固定供 dashboard 引用）
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: relay-prom
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+
+  - name: Loki
+    uid: relay-loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+
+  - name: Elasticsearch
+    uid: relay-es
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200    # compose 网内容器互联（服务名 elasticsearch；relay-es 仅是本 uid，非主机名）
+    database: "conversation-*"        # v2.7 归档月度索引（步骤 16 落地后生效）
+    jsonData:
+      esVersion: "8.17.0"
+      timeField: "ts"

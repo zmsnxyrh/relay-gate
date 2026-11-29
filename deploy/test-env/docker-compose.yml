@@ -1,0 +1,47 @@
+# ===================================================================
+# relay-gate 测试环境 · 最小集（专属 Docker 服务器运行）
+# PG16（Flyway 自动建表） + Redis7 单实例（对齐生产红线口径）
+# 密码经 .env 注入：cp .env.example .env 后修改
+# ===================================================================
+services:
+  pg:
+    image: postgres:16
+    container_name: relaygate-pg
+    environment:
+      POSTGRES_DB: relaygate
+      POSTGRES_USER: relaygate_app          # 测试环境应用账号即库 owner（生产走 deploy/pg-apply.sql 由 DBA 建号）
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?请在 .env 设置 PG_PASSWORD}
+    ports:
+      - "35432:5432"                        # 宿主机非默认端口防撞
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relaygate_app -d relaygate"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    container_name: relaygate-redis
+    # 对齐生产关键口径：noeviction（队列角色禁驱逐）+ AOF always（不丢消息红线的持久化语义）
+    # —— 测试环境也对齐，验出来的行为才代表生产
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?请在 .env 设置 REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    ports:
+      - "36379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep PONG"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+  redis-data:

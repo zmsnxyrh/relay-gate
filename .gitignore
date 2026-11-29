@@ -1,0 +1,23 @@
+target/
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# 编辑器会话/AI 工具目录
+.zcode/
+.claude/
+
+# Python 工具缓存
+__pycache__/
+
+# 运行期本地数据（WAL/审计，prd 落 PVC）
+data/
+logs/
+*.log
+
+# 本地环境变量文件（凭证禁止进 git）
+.env
+
+# 本地凭证文档（明文连接信息/密码，禁进 git；模板与指引见 deploy/test-env/README.md）
+*.local.md

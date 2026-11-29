@@ -1,0 +1,47 @@
+# ===================================================================
+# relay-gate 测试环境 · relay 本体（挂入既有 middleware 集网络/数据卷）
+# 前置：middleware 集已运行（网络 relay-gate-test_default、卷 relay-gate-test_relay-data）；
+#       jar 已 scp 到 ./relay/app.jar；种子已放 ./relay-config/application.yml；
+#       .env 追加 PG_APP_PASSWORD（共享 PG 20325 的 relaygate_app 密码）
+# 用法：docker compose -p relay-gate-test -f docker-compose.relay.yml up -d
+# 注：哨兵以服务名通告主节点，relay 必须与哨兵同网络
+# ===================================================================
+services:
+  relay:
+    image: eclipse-temurin:21-jre
+    container_name: relaygate-app
+    restart: unless-stopped
+    command: java -XX:MaxRAMPercentage=75 -jar /app/app.jar
+    environment:
+      TZ: Asia/Shanghai
+      # 长连接网关（v2.5）：连本机（服务器）常驻的 mock_wecom_ws.py（连真实企微时换 wss://openws.work.weixin.qq.com）
+      RELAY_LONGCONN_WSURL: ws://host.docker.internal:9101
+      # Redis：容器内服务名直连哨兵集（自动故障转移）
+      SPRING_DATA_REDIS_SENTINEL_MASTER: relay-main
+      SPRING_DATA_REDIS_SENTINEL_NODES: sentinel-1:26379,sentinel-2:26379,sentinel-3:26379
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 设置}
+      # PG：宿主既有 PG 容器（经 host.docker.internal 访问，端口按环境调整）
+      SPRING_DATASOURCE_URL: jdbc:postgresql://host.docker.internal:20325/relaygate
+      SPRING_DATASOURCE_USERNAME: relaygate_app
+      SPRING_DATASOURCE_PASSWORD: ${PG_APP_PASSWORD:?请在 .env 追加 PG_APP_PASSWORD}
+      RELAY_MASTER_KEY: ${RELAY_MASTER_KEY:?请在 .env 设置}
+      RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:?请在 .env 设置}
+      RELAY_WAL_DIR: /data/wal          # PVC 语义：卷 relay-data，promtail 同卷采审计
+      RELAY_AUDIT_DIR: /data/audit
+      SPRING_CONFIG_ADDITIONAL_LOCATION: /app/seed/
+    ports:
+      - "38080:7777"     # 应用实际监听 7777（application.yml server.port）；开发机 mock 从外部打 38080
+    volumes:
+      - ./relay/app.jar:/app/app.jar:ro
+      - ./relay-config:/app/seed:ro
+      - relay-data:/data
+
+volumes:
+  relay-data:
+    name: relay-gate-test_relay-data
+    external: true          # promtail 已挂该卷采审计，必须复用
+
+networks:
+  default:
+    name: relay-gate-test_default
+    external: true          # 挂入 middleware 集既有网络（哨兵/副本服务名寻址）

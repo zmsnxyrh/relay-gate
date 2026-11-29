@@ -1,0 +1,12 @@
+# ===================================================================
+# 压测限流覆盖（《压测方案.md》P0：四级限流调高，S1 阶梯吞吐/S2 耐力用）
+# 用法：docker compose -p relay-gate-test -f docker-compose.relay.yml \
+#         -f docker-compose.bench.yml up -d relay
+# S1b（限流漏斗）前须撤下本文件恢复默认限流（global 500/bot 100/chat 10/user 2）
+# 注：限流为实例级配置（RelayProperties，非 per-bot），故用 SPRING_APPLICATION_JSON 覆盖
+# ===================================================================
+services:
+  relay:
+    environment:
+      SPRING_APPLICATION_JSON: >-
+        {"relay":{"rate-limit":{"global":{"rate":3000,"burst":6000},"bot":{"rate":3000,"burst":6000},"chat":{"rate":3000,"burst":6000},"user":{"rate":3000,"burst":6000}}}}

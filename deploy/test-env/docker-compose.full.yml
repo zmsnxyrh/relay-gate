@@ -1,0 +1,212 @@
+# ===================================================================
+# relay-gate 测试环境 · 全量集（高配服务器）
+# 覆盖：PG16 + Redis 哨兵六件套(AOF always/noeviction) + relay 本体
+#       + 观测自建栈(Prometheus/Alertmanager/Grafana + Loki/Promtail)
+# relay 容器化的两个原因：
+#   1) Promtail 必须与审计文件同机（挂载 /data 卷采集）
+#   2) 哨兵以 Docker 服务名通告主节点，relay 须在同网络内寻址
+# 用法：
+#   mvn clean package -DskipTests   # 开发机打包
+#   cp target/relay-gate-*.jar relay/app.jar
+#   cp relay-config/application-seed.example.yml relay-config/application-seed.yml
+#   cp .env.example .env && vim .env
+#   docker compose -f docker-compose.full.yml up -d
+# ===================================================================
+x-redis-common: &redis-common
+  image: redis:7
+  restart: unless-stopped
+
+services:
+  # ---------------- 消息主链 ----------------
+  pg:
+    image: postgres:16
+    container_name: relaygate-pg
+    environment:
+      POSTGRES_DB: relaygate
+      POSTGRES_USER: relaygate_app
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?请在 .env 设置}
+    ports:
+      - "35432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relaygate_app -d relaygate"]
+      interval: 5s
+      retries: 10
+
+  redis-master:
+    <<: *redis-common
+    container_name: relaygate-redis-master
+    # noeviction + AOF always：对齐生产红线口径（副本见下）
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?请在 .env 设置}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    ports:
+      - "36380:6379"
+    volumes:
+      - redis-master-data:/data
+
+  redis-replica-1:
+    <<: *redis-common
+    container_name: relaygate-redis-replica-1
+    command: >
+      redis-server
+      --replicaof redis-master 6379
+      --masterauth ${REDIS_PASSWORD}
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    depends_on: [redis-master]
+    volumes:
+      - redis-replica1-data:/data
+
+  redis-replica-2:
+    <<: *redis-common
+    container_name: relaygate-redis-replica-2
+    command: >
+      redis-server
+      --replicaof redis-master 6379
+      --masterauth ${REDIS_PASSWORD}
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    depends_on: [redis-master]
+    volumes:
+      - redis-replica2-data:/data
+
+  sentinel-1:
+    <<: *redis-common
+    container_name: relaygate-sentinel-1
+    depends_on: [redis-master]
+    entrypoint: ["sh", "-c"]
+    command: >
+      'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment: {REDIS_PASSWORD: "${REDIS_PASSWORD}"}
+    ports: ["36381:26379"]
+
+  sentinel-2:
+    <<: *redis-common
+    container_name: relaygate-sentinel-2
+    depends_on: [redis-master]
+    entrypoint: ["sh", "-c"]
+    command: >
+      'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment: {REDIS_PASSWORD: "${REDIS_PASSWORD}"}
+    ports: ["36382:26379"]
+
+  sentinel-3:
+    <<: *redis-common
+    container_name: relaygate-sentinel-3
+    depends_on: [redis-master]
+    entrypoint: ["sh", "-c"]
+    command: >
+      'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment: {REDIS_PASSWORD: "${REDIS_PASSWORD}"}
+    ports: ["36383:26379"]
+
+  # relay 本体（jar 由开发机打包后放入 relay/app.jar）
+  relay:
+    image: eclipse-temurin:21-jre
+    container_name: relaygate-app
+    depends_on: [pg, sentinel-1, sentinel-2, sentinel-3]
+    command: java -XX:MaxRAMPercentage=75 -jar /app/app.jar
+    environment:
+      SPRING_DATA_REDIS_SENTINEL_MASTER: relay-main
+      SPRING_DATA_REDIS_SENTINEL_NODES: sentinel-1:26379,sentinel-2:26379,sentinel-3:26379
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://pg:5432/relaygate
+      SPRING_DATASOURCE_USERNAME: relaygate_app
+      SPRING_DATASOURCE_PASSWORD: ${PG_PASSWORD}
+      RELAY_MASTER_KEY: ${RELAY_MASTER_KEY:?请在 .env 设置}
+      RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:?请在 .env 设置}
+      RELAY_WAL_DIR: /data/wal
+      RELAY_AUDIT_DIR: /data/audit
+      SPRING_CONFIG_ADDITIONAL_LOCATION: /app/seed/
+    ports:
+      - "38080:8080"     # 开发机 mock（mock_wecom/run_e2e）从外部打这里
+    volumes:
+      - ./relay/app.jar:/app/app.jar:ro
+      - ./relay-config:/app/seed:ro
+      - relay-data:/data
+
+  # ---------------- 观测自建栈 ----------------
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.69.0
+    container_name: relaygate-redis-exporter
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: relaygate-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./obs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./obs/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - prom-data:/prometheus
+    ports:
+      - "39090:9090"
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: relaygate-alertmanager
+    volumes:
+      - ./obs/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "39093:9093"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: relaygate-grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - ./obs/grafana-provisioning:/etc/grafana/provisioning/datasources:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "33000:3000"
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.3.2
+    container_name: relaygate-loki
+    command: -config.file=/etc/loki/loki-config.yml
+    volumes:
+      - ./obs/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki
+    ports:
+      - "33100:3100"
+    restart: unless-stopped
+
+  promtail:
+    image: grafana/promtail:3.3.2
+    container_name: relaygate-promtail
+    command: -config.file=/etc/promtail/promtail-config.yml
+    volumes:
+      - ./obs/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      - relay-data:/data:ro          # 与 relay 同卷：采集审计 JSONL
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+  redis-master-data:
+  redis-replica1-data:
+  redis-replica2-data:
+  relay-data:
+  prom-data:
+  grafana-data:
+  loki-data:

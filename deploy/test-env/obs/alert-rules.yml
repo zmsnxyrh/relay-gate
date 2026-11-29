@@ -1,0 +1,44 @@
+# 5 条核心告警（服务器 plain Prometheus 格式）
+groups:
+  - name: relay-gate
+    rules:
+      # 1. 队列积压：任一 bot 主队列 XLEN 持续超 1 万（低水位探测循环发布 relay_stream_backlog）
+      - alert: RelayQueueBacklog
+        expr: relay_stream_backlog > 10000
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "主队列积压 {{ $value }} 条（bot={{ $labels.botKey }}）"
+
+      # 2. WAL 非空持续 >5min（降级中或重放受阻——发布门禁项）
+      - alert: RelayWalPending
+        expr: relay_wal_pending_lines > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "WAL 未清空（{{ $value }} 行）；此期间禁止发布"
+
+      # 3. 死信增长 / PG 不可用搬运滞留（口径=PG 实际新增行，v2.11 步骤 19：与表行数可对账）
+      - alert: RelayDeadLetterGrowing
+        expr: increase(relay_deadletter_new_total[15m]) > 0 or increase(relay_pg_unavailable_total[15m]) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "死信增长或 PG 搬运滞留（检查 agent 可用性）"
+
+      # 4. degraded=1（Redis 故障/高水位分流/本地降级限流）
+      - alert: RelayDegraded
+        expr: relay_degraded == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "relay 处于降级模式（消息落 WAL 中，容量 ~3-5h）"
+
+      # 5. Redis 主从/哨兵异常（副本断链为哨兵切换的代理信号；
+      #    哨兵切换期间 relay 侧表现由 #4 degraded 覆盖）
+      - alert: RelayRedisReplicationBroken
+        expr: redis_master_link_status == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Redis 副本与主断链（{{ $labels.instance }}）"

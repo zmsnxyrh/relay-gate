@@ -1,0 +1,125 @@
+# ===================================================================
+# relay-gate 主配置（所有环境共享的默认值）
+# 环境差异放 application-{local,dev,prd}.yml；未显式指定环境时默认 local
+# ===================================================================
+
+spring:
+  application:
+    name: relay-gate
+  profiles:
+    # prd 必须显式 --spring.profiles.active=prd，防止误连生产
+    default: local
+  threads:
+    virtual:
+      enabled: true          # JDK21 虚拟线程：IO 密集转发场景
+  jackson:
+    default-property-inclusion: non_null
+    time-zone: Asia/Shanghai
+  lifecycle:
+    timeout-per-shutdown-phase: 30s   # 优雅停机：消化 in-flight 后退出
+  task:
+    scheduling:
+      pool:
+        size: 5            # 兜底默认池（虚拟线程模式下 Boot 实际用 SimpleAsyncTaskScheduler，本项被忽略）；
+                           # 全部 @Scheduled 已按域拆独立调度器（SchedulingIsolationConfig，回归 BUG-B：
+                           # queue/longconn/archive/housekeeping 四域，任一域阻塞不殃及其余 + ErrorHandler 兜底）
+  data:
+    redis:
+      connect-timeout: 1s     # 故障发现代价上界（默认无 → 靠命令超时拖满 60s，击穿企微 5s ACK 窗口；实测教训）
+      timeout: 2s             # 命令超时：健康态 XADD <1ms，2s 仅作故障探测上界
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true          # 历史库基线保护
+
+mybatis:
+  mapper-locations: classpath:mapper/**/*.xml   # SQL 只写 XML
+  configuration:
+    map-underscore-to-camel-case: true
+
+server:
+  port: 7777
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,circuitbreakers,circuitbreakerevents   # 熔断两端点为自研轻量实现（v2.11 步骤 19 观测缺口：演练 15h+ 不自愈且 404 无从观测）
+  endpoint:
+    health:
+      probes:
+        enabled: true          # 暴露 /actuator/health/liveness 与 /readiness（K8s 探针）
+  health:
+    redis:
+      enabled: false           # 存活/就绪探针不含 Redis
+    db:
+      enabled: false           # PG 不在消息主链：DB 故障不摘流量，仅指标+告警
+    elasticsearch:
+      enabled: false           # ES 亦不在主链：归档 ES 故障只影响搬运/查询（滞留+告警），不摘流量
+
+# ------------------------------------------------------------------
+# relay-gate 业务参数（绑定 RelayProperties；默认值即生产基线，压测后调优）
+# ------------------------------------------------------------------
+relay:
+  master-key: ${RELAY_MASTER_KEY:}      # 凭证 AES-GCM 主密钥（Base64 32B）
+  max-message-size-bytes: 65536         # 单条消息上限 64KB，超限回「消息过长」（绑定点见 RelayProperties.maxMessageSizeBytes）
+  rate-limit:
+    enabled: true
+    local-fallback-per-instance: 500    # Redis 降级期本地令牌桶 500/s/实例
+    global:
+      rate: 500                         # 全局级（条/秒）
+      burst: 1000
+    bot:
+      rate: 100
+      burst: 200
+    chat:
+      rate: 10
+      burst: 20
+    user:
+      rate: 2                           # 用户级防刷
+      burst: 4
+  queue:
+    max-length: 100000                  # stream MAXLEN（纯理论兜底）
+    high-watermark-ratio: 0.8           # 积压 8 万停 XADD 走 WAL，修剪永不触发
+    low-watermark: 40000                # 消化至 4 万恢复直写与 WAL 重放
+    max-retries: 3
+    retry-backoff-seconds: [1, 2, 4]    # 退避钉死，与 agent 重排窗口联动
+    xclaim-min-idle-seconds: 45         # 须大于最坏持有 37s（3×10s 超时+1+2+4s 退避）防误抢退避中消息
+    wait-replicas: 1                    # XADD 后 WAIT 1 副本确认才 ACK
+    wait-timeout-ms: 300                # WAIT 短超时（建议 200~500）：超时按成功处理（主 AOF always 已落，不回退重试）
+  wal:
+    max-file-size-mb: 64
+    replay-probe-interval-seconds: 30
+  stream:
+    idle-finish-seconds: 120           # 流式会话空闲自动 finish 阈值（防气泡悬挂）
+    session-ttl-hours: 1               # 会话 TTL 上限（随 response_url 1h 口径）
+  longconn:                             # 长连接接入（v2.5）
+    ws-url: wss://openws.work.weixin.qq.com
+    heartbeat-interval-seconds: 30     # 官方建议 30s（cmd=ping 应用层帧）
+    heartbeat-dead-after-seconds: 75   # 超时未收 ack 判死重连
+    reconnect-base-delay-seconds: 1    # 退避 1s/2s/4s…指数递增
+    reconnect-max-delay-seconds: 30
+    lease-ttl-seconds: 15              # per-bot 选主 lease TTL（崩溃接管延迟上界）
+    elector-poll-ms: 5000              # 选主轮询/续期 tick（@Scheduled 占位符）
+    request-timeout-seconds: 10        # 出站帧 ack 等待
+    push-throttle-millis: 3000         # 流式刷新节流（会话配额 30/min 保守口径）
+    push-tick-millis: 500
+    session-max-duration-seconds: 600  # 平台 10min 硬限，提前主动收尾
+    index-ttl-hours: 24                # longconn 投递ID索引 TTL（对齐平台 24h 回复窗）
+    peer-url-template: ""              # 多 Pod send 转发模板（如 http://{instanceId}.relay-gate-hs:7777）；空=单实例
+    stream-content-max-bytes: 20480    # 官方流式帧 content 上限
+    unhealthy-yield-seconds: 60        # 持主者 WS 断开重连失败持续超此值主动让主
+  archive:                             # 内容归档：捕获→本地 JSONL→搬运工→ES；Redis/ES 均不在消息主链
+    dir: /data/archive                 # prd PVC；local profile 覆盖为 ./data/archive
+    fail-closed: false                 # true：入站归档写失败按拦截处理（合规极端场景，README 权衡）
+    ship-interval-millis: 5000         # 搬运周期
+    ship-batch: 500                    # 搬运批量（行）
+    es-url: ${RELAY_ES_URL:http://relay-es:9200}   # ES 地址（集群内 Service 短名；local 连服务器宿主 39200，prd 变更只动环境）
+  audit:
+    mask-content: true                 # 审计内容脱敏
+  config-refresh-interval-ms: 30000    # bot 配置 PG 刷新间隔
+  admin-token: ${RELAY_ADMIN_TOKEN:}   # /admin/* 运维 token（留空则 admin 端点整体拒绝，fail closed）
+  # wal.dir / audit.dir / bots[] 按环境在 profile 中配置
+  # bots[] 为种子/兜底配置：凭证字段（token/aesKey/secret/apiKey）在 yaml 中为 AES-GCM 密文（与 PG bot_config 行同构），
+  # 主密钥经 ${ENV_VAR} 注入解密；禁止任何明文凭证进 git

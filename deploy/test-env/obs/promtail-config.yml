@@ -1,0 +1,28 @@
+# Promtail：采集 relay 容器挂载卷上的审计 JSONL（与 relay 同 /data 卷）
+server:
+  http_listen_port: 9080
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: relay-audit
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: relay-audit
+          app: relay-gate
+          __path__: /data/audit/*.jsonl
+    pipeline_stages:
+      - json:
+          expressions:
+            action: action
+            botKey: botKey
+      - labels:
+          action: ""
+      - timestamp:
+          source: ts
+          format: unix_ms

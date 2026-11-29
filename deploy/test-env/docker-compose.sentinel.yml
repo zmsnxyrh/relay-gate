@@ -1,0 +1,92 @@
+# ===================================================================
+# relay-gate 测试环境 · 哨兵集（E2E「kill -9 主节点 → 哨兵切换 → 已 ACK 消息零丢失」专项）
+# 拓扑对齐生产：1 主 + 2 副本（均 AOF always）+ 3 哨兵，quorum=2
+# 用法：docker compose -f docker-compose.sentinel.yml up -d
+# ===================================================================
+x-redis-common: &redis-common
+  image: redis:7
+  restart: unless-stopped
+
+services:
+  redis-master:
+    <<: *redis-common
+    container_name: relaygate-redis-master
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?请在 .env 设置 REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    ports:
+      - "36380:6379"
+
+  redis-replica-1:
+    <<: *redis-common
+    container_name: relaygate-redis-replica-1
+    command: >
+      redis-server
+      --replicaof redis-master 6379
+      --masterauth ${REDIS_PASSWORD}
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always                 # 副本也 always：消除 WAIT 1 的 <1s fsync 残余窗口
+    depends_on:
+      - redis-master
+
+  redis-replica-2:
+    <<: *redis-common
+    container_name: relaygate-redis-replica-2
+    command: >
+      redis-server
+      --replicaof redis-master 6379
+      --masterauth ${REDIS_PASSWORD}
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+      --appendfsync always
+    depends_on:
+      - redis-master
+
+  # 三哨兵各写各的配置（sentinel 会回写自身状态，禁共享配置文件）
+  sentinel-1:
+    image: redis:7
+    container_name: relaygate-sentinel-1
+    depends_on:
+      - redis-master
+    command: >
+      sh -c 'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 设置 REDIS_PASSWORD}
+    ports:
+      - "36381:26379"
+
+  sentinel-2:
+    image: redis:7
+    container_name: relaygate-sentinel-2
+    depends_on:
+      - redis-master
+    command: >
+      sh -c 'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    ports:
+      - "36382:26379"
+
+  sentinel-3:
+    image: redis:7
+    container_name: relaygate-sentinel-3
+    depends_on:
+      - redis-master
+    command: >
+      sh -c 'printf "sentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor relay-main redis-master 6379 2\nsentinel auth-pass relay-main $${REDIS_PASSWORD}\nsentinel down-after-milliseconds relay-main 5000\nsentinel failover-timeout relay-main 15000\nsentinel parallel-syncs relay-main 1\n" > /tmp/sentinel.conf &&
+      redis-sentinel /tmp/sentinel.conf'
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    ports:
+      - "36383:26379"
+
+# 切换演练：docker stop relaygate-redis-master（模拟主宕，比 kill -9 温和；
+# 严格 kill -9 用 docker inspect 拿 PID 后 kill，验证 AOF always 语义）

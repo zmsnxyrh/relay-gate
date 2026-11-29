@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.relaygate.db.mapper.BotConfigMapper">
+
+    <!-- 结果列映射：显式列名（禁 SELECT *） -->
+    <resultMap id="botConfigResultMap" type="com.relaygate.db.entity.BotConfigEntity">
+        <id column="id" property="id"/>                          <!-- 主键 -->
+        <result column="bot_key" property="botKey"/>              <!-- 机器人唯一标识 -->
+        <result column="type" property="type"/>                   <!-- 协议类型码值 -->
+        <result column="corp_id" property="corpId"/>              <!-- 企业 CorpID -->
+        <result column="agent_id" property="agentId"/>            <!-- 自建应用 agentId -->
+        <result column="secret_cipher" property="secretCipher"/>  <!-- secret 密文 -->
+        <result column="token_cipher" property="tokenCipher"/>    <!-- 验签 token 密文 -->
+        <result column="aes_key_cipher" property="aesKeyCipher"/> <!-- EncodingAESKey 密文 -->
+        <result column="connection_mode" property="connectionMode"/>  <!-- 接入模式码值 -->
+        <result column="ws_bot_id" property="wsBotId"/>           <!-- 长连接 BotID -->
+        <result column="ws_secret_cipher" property="wsSecretCipher"/>  <!-- 长连接 Secret 密文 -->
+        <result column="agent_base_url" property="agentBaseUrl"/>  <!-- agent 内网地址 -->
+        <result column="agent_api_key_cipher" property="agentApiKeyCipher"/>  <!-- API key 密文 -->
+        <result column="allowed_msg_types" property="allowedMsgTypes"/>    <!-- 消息类型白名单 -->
+        <result column="streaming" property="streaming"/>         <!-- 流式开关 -->
+        <result column="webhook_url" property="webhookUrl"/>      <!-- webhook 地址 -->
+        <result column="chat_targets" property="chatTargets"
+                typeHandler="com.relaygate.db.typehandler.JsonMapTypeHandler"/>  <!-- chatId→webhook 映射 JSONB -->
+        <result column="prompts" property="prompts"
+                typeHandler="com.relaygate.db.typehandler.JsonMapTypeHandler"/>  <!-- 文案覆盖 JSONB -->
+        <result column="enabled" property="enabled"/>             <!-- 启用开关 -->
+        <result column="created_at" property="createdAt"/>        <!-- 创建时间 -->
+        <result column="updated_at" property="updatedAt"/>        <!-- 更新时间 -->
+    </resultMap>
+
+    <!-- SQL 片段：全量显式列（两处复用） -->
+    <sql id="allColumns">
+        id, bot_key, type, corp_id, agent_id, secret_cipher, token_cipher, aes_key_cipher,
+        connection_mode, ws_bot_id, ws_secret_cipher,
+        agent_base_url, agent_api_key_cipher, allowed_msg_types, streaming,
+        webhook_url, chat_targets, prompts, enabled, created_at, updated_at
+    </sql>
+
+    <!-- 全表查询：刷新线程 30s 一次，低频；显式列 -->
+    <select id="selectAll" resultMap="botConfigResultMap">
+        SELECT <include refid="allColumns"/>
+        FROM bot_config
+        ORDER BY bot_key
+    </select>
+
+    <!-- 行数统计：种子播种决策（表空才播种） -->
+    <select id="countAll" resultType="long">
+        SELECT COUNT(*)
+        FROM bot_config
+    </select>
+
+    <!-- 查单 bot 的 api-key 密文（P4 ② fail-closed 校验；显式单列） -->
+    <select id="selectAgentApiKeyCipher" resultType="string">
+        SELECT agent_api_key_cipher
+        FROM bot_config
+        WHERE bot_key = #{botKey}
+    </select>
+
+    <!-- 种子导入：bot_key 冲突忽略，幂等；prompts 走 JSONB typeHandler -->
+    <insert id="insertOnConflictIgnore">
+        INSERT INTO bot_config
+            (bot_key, type, corp_id, agent_id, secret_cipher, token_cipher, aes_key_cipher,
+             connection_mode, ws_bot_id, ws_secret_cipher,
+             agent_base_url, agent_api_key_cipher, allowed_msg_types, streaming,
+             webhook_url, chat_targets, prompts, enabled)
+        VALUES
+        <foreach collection="seeds" item="s" separator=",">
+            (#{s.botKey}, #{s.type}, #{s.corpId}, #{s.agentId}, #{s.secretCipher}, #{s.tokenCipher},
+             #{s.aesKeyCipher}, #{s.connectionMode}, #{s.wsBotId}, #{s.wsSecretCipher},
+             #{s.agentBaseUrl}, #{s.agentApiKeyCipher}, #{s.allowedMsgTypes},
+             #{s.streaming}, #{s.webhookUrl},
+             #{s.chatTargets, typeHandler=com.relaygate.db.typehandler.JsonMapTypeHandler}::jsonb,
+             #{s.prompts, typeHandler=com.relaygate.db.typehandler.JsonMapTypeHandler}::jsonb,
+             #{s.enabled})
+        </foreach>
+        ON CONFLICT (bot_key) DO NOTHING
+    </insert>
+
+    <!-- admin upsert（v2.5）：冲突全列更新；凭证列空值 COALESCE 沿用旧密文（部分更新语义）；
+         chat_targets/prompts NOT NULL → 插入 null 给默认 '{}'，更新 null 沿用旧值（防误清配置） -->
+    <insert id="upsert">
+        INSERT INTO bot_config
+            (bot_key, type, corp_id, agent_id, secret_cipher, token_cipher, aes_key_cipher,
+             connection_mode, ws_bot_id, ws_secret_cipher,
+             agent_base_url, agent_api_key_cipher, allowed_msg_types, streaming,
+             webhook_url, chat_targets, prompts, enabled)
+        VALUES
+            (#{botKey}, #{type}, #{corpId}, #{agentId}, #{secretCipher}, #{tokenCipher}, #{aesKeyCipher},
+             #{connectionMode}, #{wsBotId}, #{wsSecretCipher},
+             #{agentBaseUrl}, #{agentApiKeyCipher}, #{allowedMsgTypes}, #{streaming},
+             #{webhookUrl},
+             COALESCE(#{chatTargets, typeHandler=com.relaygate.db.typehandler.JsonMapTypeHandler}::jsonb, '{}'::jsonb),
+             COALESCE(#{prompts, typeHandler=com.relaygate.db.typehandler.JsonMapTypeHandler}::jsonb, '{}'::jsonb),
+             #{enabled})
+        ON CONFLICT (bot_key) DO UPDATE SET
+            type = EXCLUDED.type,
+            corp_id = EXCLUDED.corp_id,
+            agent_id = EXCLUDED.agent_id,
+            secret_cipher = COALESCE(NULLIF(EXCLUDED.secret_cipher, ''), bot_config.secret_cipher),
+            token_cipher = COALESCE(NULLIF(EXCLUDED.token_cipher, ''), bot_config.token_cipher),
+            aes_key_cipher = COALESCE(NULLIF(EXCLUDED.aes_key_cipher, ''), bot_config.aes_key_cipher),
+            connection_mode = EXCLUDED.connection_mode,
+            ws_bot_id = EXCLUDED.ws_bot_id,
+            ws_secret_cipher = COALESCE(NULLIF(EXCLUDED.ws_secret_cipher, ''), bot_config.ws_secret_cipher),
+            agent_base_url = EXCLUDED.agent_base_url,
+            agent_api_key_cipher = COALESCE(NULLIF(EXCLUDED.agent_api_key_cipher, ''), bot_config.agent_api_key_cipher),
+            allowed_msg_types = EXCLUDED.allowed_msg_types,
+            streaming = EXCLUDED.streaming,
+            webhook_url = COALESCE(NULLIF(EXCLUDED.webhook_url, ''), bot_config.webhook_url),
+            chat_targets = COALESCE(EXCLUDED.chat_targets, bot_config.chat_targets),
+            prompts = COALESCE(EXCLUDED.prompts, bot_config.prompts),
+            enabled = EXCLUDED.enabled,
+            updated_at = now()
+    </insert>
+</mapper>

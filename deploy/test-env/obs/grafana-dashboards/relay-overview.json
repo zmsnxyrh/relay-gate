@@ -1,0 +1,176 @@
+{
+  "uid": "relay-overview",
+  "title": "relay-gate 业务总览",
+  "tags": ["relay-gate"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-3h", "to": "now" },
+  "panels": [
+    { "type": "row", "title": "红线（不能丢消息）——这排全绿才健康", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "id": 100 },
+    {
+      "type": "stat", "title": "降级状态", "id": 1,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "max(relay_degraded)" }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] },
+          "mappings": [{ "type": "value", "options": { "0": { "text": "正常", "index": 0 }, "1": { "text": "降级·WAL兜底中", "index": 1 } } }],
+          "noValue": "无数据"
+        }, "overrides": []
+      }
+    },
+    {
+      "type": "stat", "title": "WAL 积压行数（恢复后应归零）", "id": 2,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "sum(relay_wal_pending_lines)" }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 10000 }] }, "noValue": "无数据" }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "活跃告警数", "id": 3,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "count(ALERTS{alertstate=\"firing\"}) OR on() vector(0)" }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }, "noValue": "0" }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "死信新增（近 1h）", "id": 4,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "sum(increase(relay_deadletter_new_total[1h])) OR on() vector(0)" }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }, "noValue": "无数据" }, "overrides": [] }
+    },
+    { "type": "row", "title": "消息流量", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 }, "id": 101 },
+    {
+      "type": "timeseries", "title": "消息速率（条/秒）：入站 → 入队/落WAL → 投递", "id": 5,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(relay_ingest_total[1m]))", "legendFormat": "入站回调" },
+        { "refId": "B", "expr": "sum(rate(relay_xadd_total[1m]))", "legendFormat": "入队 Redis" },
+        { "refId": "C", "expr": "sum(rate(relay_wal_append_total[1m]))", "legendFormat": "落 WAL（降级）" },
+        { "refId": "D", "expr": "sum(rate(relay_deliver_total{result=\"ok\"}[1m]))", "legendFormat": "投递 agent 成功" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "拦截分类（条/5min，按原因）", "id": 6,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "targets": [{ "refId": "A", "expr": "sum by (reason) (rate(relay_intercept_total[5m]) > 0)", "legendFormat": "{{reason}}" }],
+      "fieldConfig": { "defaults": { "custom": { "fillOpacity": 20 } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "回调 ACK 延迟均值（须远低于 5s）", "id": 7,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "targets": [{ "refId": "A", "expr": "sum(rate(http_server_requests_seconds_sum{uri=~\"/callback/.*\"}[5m])) / sum(rate(http_server_requests_seconds_count{uri=~\"/callback/.*\"}[5m]))", "legendFormat": "ACK 均值" }],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 10 }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "回调 QPS", "id": 8,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "targets": [{ "refId": "A", "expr": "sum(rate(http_server_requests_seconds_count{uri=~\"/callback/.*\"}[5m]))", "legendFormat": "QPS" }],
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] }
+    },
+    { "type": "row", "title": "队列与回复通道", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 }, "id": 102 },
+    {
+      "type": "timeseries", "title": "各 bot 积压条数（top5；持续>1万会告警）", "id": 9,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 23 },
+      "targets": [{ "refId": "A", "expr": "topk(5, relay_stream_backlog)", "legendFormat": "{{botKey}}" }],
+      "fieldConfig": { "defaults": { "custom": { "fillOpacity": 10 }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 10000 }] } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "回复通道（send/push 成败）", "id": 10,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (result) (rate(relay_send_total[5m]))", "legendFormat": "send-{{result}}" },
+        { "refId": "B", "expr": "sum by (channel, result) (rate(relay_push_total[5m]))", "legendFormat": "push-{{channel}}-{{result}}" }
+      ],
+      "fieldConfig": { "defaults": { "custom": { "fillOpacity": 10 } }, "overrides": [] }
+    },
+    { "type": "row", "title": "依赖健康（中间件）", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 }, "id": 103 },
+    {
+      "type": "stat", "title": "Redis 节点在线（应为 3）", "id": 11,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 32 },
+      "targets": [{ "refId": "A", "expr": "sum(redis_up)" }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 3 }] }, "noValue": "0" }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "主从同步状态（1=在线 0=断开）", "id": 12,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 5, "w": 9, "x": 6, "y": 32 },
+      "targets": [{ "refId": "A", "expr": "redis_master_link_status", "legendFormat": "{{node}}" }],
+      "fieldConfig": { "defaults": { "custom": { "fillOpacity": 30 }, "decimals": 0 }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "PG 不可用次数（近 1h，不降级收发仅告警）", "id": 13,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 5, "w": 6, "x": 15, "y": 32 },
+      "targets": [{ "refId": "A", "expr": "sum(increase(relay_pg_unavailable_total[1h])) OR on() vector(0)" }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }] }, "noValue": "0" }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "agent 熔断状态（0=闭合 1=半开 2=打开）", "id": 20,
+      "datasource": { "type": "prometheus", "uid": "relay-prom" },
+      "gridPos": { "h": 5, "w": 3, "x": 21, "y": 32 },
+      "targets": [{ "refId": "A", "expr": "max(relay_agent_breaker_state)", "legendFormat": "{{botKey}}" }],
+      "fieldConfig": { "defaults": { "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 2 }] }, "noValue": "闭合" }, "overrides": [] },
+      "description": "v2.11 步骤 19：演练中熔断 15h+ 不自愈且无观测。任一 bot 打开即红；明细/事件看 /actuator/circuitbreakers 与 /actuator/circuitbreakerevents"
+    },
+    { "type": "row", "title": "审计留痕（最近事件，原文见 Loki）", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 37 }, "id": 104 },
+    {
+      "type": "logs", "title": "审计事件流", "id": 14,
+      "datasource": { "type": "loki", "uid": "relay-loki" },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 38 },
+      "targets": [{ "refId": "A", "expr": "{job=\"relay-audit\"}", "queryType": "range" }]
+    },
+    { "type": "row", "title": "内容归档（v2.7 · 明细检索在 Kibana，这里看总量与健康）", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 47 }, "id": 105 },
+    {
+      "type": "stat", "title": "归档文档总数（进+出，随顶部时间范围）", "id": 15,
+      "datasource": { "type": "elasticsearch", "uid": "relay-es" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 48 },
+      "targets": [{ "refId": "A", "query": "*", "metrics": [{ "type": "count", "id": "1" }], "bucketAggs": [{ "type": "date_histogram", "id": "2", "field": "ts", "settings": { "interval": "1d" } }] }],
+      "fieldConfig": { "defaults": { "noValue": "暂无数据", "reduceOptions": { "calcs": ["sum"] } }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "入站归档（用户→机器人）", "id": 16,
+      "datasource": { "type": "elasticsearch", "uid": "relay-es" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 48 },
+      "targets": [{ "refId": "A", "query": "direction:in", "metrics": [{ "type": "count", "id": "1" }], "bucketAggs": [{ "type": "date_histogram", "id": "2", "field": "ts", "settings": { "interval": "1d" } }] }],
+      "fieldConfig": { "defaults": { "noValue": "暂无数据", "reduceOptions": { "calcs": ["sum"] } }, "overrides": [] }
+    },
+    {
+      "type": "stat", "title": "出站归档（机器人→用户）", "id": 17,
+      "datasource": { "type": "elasticsearch", "uid": "relay-es" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 48 },
+      "targets": [{ "refId": "A", "query": "direction:out", "metrics": [{ "type": "count", "id": "1" }], "bucketAggs": [{ "type": "date_histogram", "id": "2", "field": "ts", "settings": { "interval": "1d" } }] }],
+      "fieldConfig": { "defaults": { "noValue": "暂无数据", "reduceOptions": { "calcs": ["sum"] } }, "overrides": [] }
+    },
+    {
+      "type": "text", "title": "", "id": 18,
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 48 },
+      "options": {
+        "mode": "html",
+        "content": "<div style='font-size:15px;line-height:1.8'><a href='http://127.0.0.1:39201/app/discover' target='_blank'><b>🔍 打开 Kibana 明细检索</b></a><br/><span style='font-size:12px;color:#888'>合规自助查询：按人/群/时间/关键词<br/>查「谁说了什么」（明文，3 年）</span></div>"
+      }
+    },
+    {
+      "type": "timeseries", "title": "归档速率（按方向）", "id": 19,
+      "datasource": { "type": "elasticsearch", "uid": "relay-es" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 52 },
+      "targets": [
+        { "refId": "A", "query": "direction:in", "legendFormat": "入站", "metrics": [{ "type": "count", "id": "1" }], "bucketAggs": [{ "type": "date_histogram", "id": "2", "field": "ts", "settings": { "interval": "auto" } }] },
+        { "refId": "B", "query": "direction:out", "legendFormat": "出站", "metrics": [{ "type": "count", "id": "1" }], "bucketAggs": [{ "type": "date_histogram", "id": "2", "field": "ts", "settings": { "interval": "auto" } }] }
+      ],
+      "fieldConfig": { "defaults": { "custom": { "fillOpacity": 15 } }, "overrides": [] }
+    }
+  ]
+}

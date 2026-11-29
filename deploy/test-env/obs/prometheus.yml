@@ -1,0 +1,38 @@
+# 服务器 Prometheus 配置（抓 relay + redis-exporter；告警推 alertmanager）
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alert-rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # relay 业务与运行指标（actuator + micrometer-prometheus）
+  - job_name: relay
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['relay:7777']
+        labels: {app: relay-gate}
+
+  # redis-exporter 多目标模式：单 exporter 经 /scrape?target= 采多节点
+  - job_name: redis
+    metrics_path: /scrape
+    static_configs:
+      - targets: ['redis://redis-master:6379']
+        labels: {node: master}
+      - targets: ['redis://redis-replica-1:6379']
+        labels: {node: replica-1}
+      - targets: ['redis://redis-replica-2:6379']
+        labels: {node: replica-2}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: redis-exporter:9121

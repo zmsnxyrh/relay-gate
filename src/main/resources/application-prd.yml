@@ -1,0 +1,35 @@
+# ===================================================================
+# prd：生产环境（K8s StatefulSet ×3）
+# 项目约定：所有凭证仅环境变量注入（K8s Secret），本文件禁止出现任何明文凭证
+# ===================================================================
+
+server:
+  port: 8080               # 容器统一口径（CI CONTAINER_PORT/k8s 模板/探针均为 8080；仅 local 用 7777）
+
+spring:
+  datasource:
+    # 独立 database + 独立账号（最小权限）
+    url: jdbc:postgresql://${RELAY_PG_HOST}:${RELAY_PG_PORT:5432}/${RELAY_PG_DB}
+    username: ${RELAY_PG_USERNAME}
+    password: ${RELAY_PG_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+  data:
+    redis:
+      # 生产 Redis Sentinel ×3（专用实例 noeviction + AOF always）
+      sentinel:
+        master: ${RELAY_REDIS_SENTINEL_MASTER:relay-main}
+        nodes: ${RELAY_REDIS_SENTINEL_NODES}   # 如 host1:26379,host2:26379,host3:26379
+      password: ${RELAY_REDIS_PASSWORD}
+
+logging:
+  level:
+    com.relaygate: INFO
+    root: WARN
+
+relay:
+  wal:
+    dir: /data/wal              # StatefulSet PVC 挂载点，禁止容器临时盘
+  audit:
+    dir: /data/audit            # 与 WAL 同卷不同目录，Promtail 采集进 Loki
+  bots: []                      # 生产 bot 清单在 PG 配置表维护（yaml 仅种子/兜底）
