@@ -58,7 +58,7 @@ public class ArchiveShipper {
     static final String METRIC_ES_UP = "relay_archive_es_up";
 
     /** 月度索引名格式 */
-    private static final DateTimeFormatter MONTH_FORMAT = DateTimeFormatter.ofPattern("yyyy.MM", Locale.ROOT);
+    static final DateTimeFormatter MONTH_FORMAT = DateTimeFormatter.ofPattern("yyyy.MM", Locale.ROOT);
 
     /** 写入别名（置备脚本 50-relay-es-setup 同源） */
     static final String WRITE_ALIAS = "conversation-write";
@@ -79,8 +79,9 @@ public class ArchiveShipper {
     private final ElasticsearchClient esClient;
     private final RelayMetrics metrics;
 
-    /** 别名就绪标记（当月索引+conversation-write；置备脚本与代码双重保证，幂等） */
-    private volatile boolean aliasReady;
+    /** 别名就绪月戳（当月索引+conversation-write 就绪时的 yyyy.MM；null=未就绪）。按月比对重检：
+     *  布尔缓存在 ES 长期健康时异常路径永不触发，跨月后新月索引永不置备、旧月索引静默吃进下月数据 */
+    volatile String aliasReadyMonth;   // 包内可见：单测直接置月戳模拟跨月
 
     /** 活跃文件已投偏移（绝对路径→字节；重启丢失→全量重投，ULID 幂等） */
     private final Map<String, Long> shippedOffsets = new ConcurrentHashMap<>();
@@ -89,7 +90,7 @@ public class ArchiveShipper {
     void registerGauges() {
         metrics.gauge(METRIC_LAG_FILES, () -> lagFileCount());
         metrics.gauge(METRIC_LAG_BYTES, () -> lagBytes());
-        metrics.gauge(METRIC_ES_UP, () -> aliasReady ? 1 : 0);
+        metrics.gauge(METRIC_ES_UP, () -> aliasReadyMonth != null ? 1 : 0);
     }
 
     /** 搬运主循环（每 5s，可配） */
@@ -115,7 +116,7 @@ public class ArchiveShipper {
                 }
             }
         } catch (Exception e) {
-            aliasReady = false;
+            aliasReadyMonth = null;
             metrics.count(METRIC_SHIPPED, "result", "fail");
             log.debug("归档搬运周期异常（滞留本地，下轮再试）: {}", e.getMessage());
         }
@@ -263,12 +264,16 @@ public class ArchiveShipper {
     /** 确保当月索引 + conversation-write 别名存在（幂等；失败置 es_up=0 并中止本轮搬运）。
      *  自建索引显式带置备模板同款 settings/mappings：此前裸建，
      *  模板后置/缺失时 replicas=1（单节点 yellow）、维度字段被动态映射成 text（term 过滤查空）。
+     *  月切按月戳比对触发（见 aliasReadyMonth）。ES 实测：别名上出现第二个写索引时
+     *  create/putAlias 整体 illegal_state_exception 拒绝，故须先摘旧月写标志再挂新月；
+     *  摘→挂间隙写入失败滞留本地，下轮重试，ULID 幂等。
      *  ES client 的 Function 重载方法多为 final（mock 不可覆写，单测用显式请求对象重载） */
     void ensureWriteAlias() throws IOException {
-        if (aliasReady) {
+        String monthly = "conversation-" + LocalDate.now(ZoneId.systemDefault()).format(MONTH_FORMAT);
+        if (monthly.equals(aliasReadyMonth)) {
             return;
         }
-        String monthly = "conversation-" + LocalDate.now(ZoneId.systemDefault()).format(MONTH_FORMAT);
+        demoteOtherWriteIndices(monthly);
         boolean exists = esClient.indices().exists(
                 co.elastic.clients.elasticsearch.indices.ExistsRequest.of(e -> e.index(monthly))).value();
         if (!exists) {
@@ -284,7 +289,31 @@ public class ArchiveShipper {
                     co.elastic.clients.elasticsearch.indices.PutAliasRequest.of(
                             p -> p.index(monthly).name(WRITE_ALIAS).isWriteIndex(true)));
         }
-        aliasReady = true;
+        aliasReadyMonth = monthly;
+    }
+
+    /** 摘除写别名上非当月索引的写标志——ES 禁止别名双写索引（实测 illegal_state_exception），
+     *  不摘则新月索引的 create/putAlias 整体被拒，搬运永久卡死 */
+    private void demoteOtherWriteIndices(String monthly) throws IOException {
+        if (!esClient.indices().exists(
+                co.elastic.clients.elasticsearch.indices.ExistsRequest.of(e -> e.index(WRITE_ALIAS))).value()) {
+            return;   // 首次置备：别名尚不存在，无可摘
+        }
+        var current = esClient.indices().getAlias(
+                co.elastic.clients.elasticsearch.indices.GetAliasRequest.of(g -> g.name(WRITE_ALIAS)));
+        for (var entry : current.result().entrySet()) {
+            if (entry.getKey().equals(monthly)) {
+                continue;
+            }
+            boolean holdsWrite = entry.getValue().aliases().values().stream()
+                    .anyMatch(a -> Boolean.TRUE.equals(a.isWriteIndex()));
+            if (holdsWrite) {
+                esClient.indices().putAlias(
+                        co.elastic.clients.elasticsearch.indices.PutAliasRequest.of(
+                                p -> p.index(entry.getKey()).name(WRITE_ALIAS).isWriteIndex(false)));
+                log.info("归档月切：旧月索引 {} 写标志摘除，写入切换 {}", entry.getKey(), monthly);
+            }
+        }
     }
 
     /** IK 分词器探测（置备脚本 _cat/plugins 的代码侧同款分支）：对 ik_max_word 一次 analyze，

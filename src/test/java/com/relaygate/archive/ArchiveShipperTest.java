@@ -63,6 +63,10 @@ class ArchiveShipperTest {
         lenient().when(indicesClient.exists(any(
                         co.elastic.clients.elasticsearch.indices.ExistsRequest.class)))
                 .thenReturn(new co.elastic.clients.transport.endpoints.BooleanResponse(true));
+        lenient().when(indicesClient.getAlias(any(
+                        co.elastic.clients.elasticsearch.indices.GetAliasRequest.class)))
+                .thenReturn(co.elastic.clients.elasticsearch.indices.GetAliasResponse.of(
+                        g -> g.result(java.util.Map.of())));
         // putAlias 返回值未被使用——mock 默认 null 即可，无需 stub
     }
 
@@ -235,6 +239,50 @@ class ArchiveShipperTest {
                 .text().analyzer());
         assertEquals("standard", captor.getValue().mappings().properties().get("content")
                 .text().searchAnalyzer());
+    }
+
+    @Test
+    void monthFlipRechecksAliasAndDemotesOldWriteIndex() throws Exception {
+        // 月切重检：月戳停在上月 → 跨月后 ensure 必须重跑。ES 实测禁止别名双写索引
+        // （create/putAlias 整体 illegal_state_exception 拒绝），故先摘旧月写标志、再挂新月
+        shipper.aliasReadyMonth = "conversation-2026.10";   // 直接置上月戳模拟跨月（包内可见）
+        when(indicesClient.getAlias(any(co.elastic.clients.elasticsearch.indices.GetAliasRequest.class)))
+                .thenReturn(co.elastic.clients.elasticsearch.indices.GetAliasResponse.of(g -> g.result(
+                        java.util.Map.of("conversation-2026.10",
+                                co.elastic.clients.elasticsearch.indices.get_alias.IndexAliases.of(a -> a.aliases(
+                                        java.util.Map.of("conversation-write",
+                                                co.elastic.clients.elasticsearch.indices.AliasDefinition.of(
+                                                        al -> al.isWriteIndex(true)))))))));
+        // setUp 默认 exists→true：当月索引已存在（置备脚本建）→ putAlias 补挂路径
+        shipper.ship();
+
+        org.mockito.ArgumentCaptor<co.elastic.clients.elasticsearch.indices.PutAliasRequest> captor =
+                org.mockito.ArgumentCaptor.forClass(co.elastic.clients.elasticsearch.indices.PutAliasRequest.class);
+        verify(indicesClient, org.mockito.Mockito.times(2)).putAlias(captor.capture());
+        var calls = captor.getAllValues();
+        assertEquals(List.of("conversation-2026.10"), calls.get(0).index());
+        assertEquals(Boolean.FALSE, calls.get(0).isWriteIndex(), "旧月写标志先摘（否则新月挂标志被 ES 整体拒绝）");
+        assertEquals("conversation-write", calls.get(0).name());
+        assertEquals(List.of("conversation-" + java.time.LocalDate.now().format(ArchiveShipper.MONTH_FORMAT)),
+                calls.get(1).index(), "写入切换到当月索引");
+        assertEquals(Boolean.TRUE, calls.get(1).isWriteIndex());
+    }
+
+    @Test
+    void sameMonthStampSkipsEnsureCalls() throws Exception {
+        // 同月月戳命中：不再对 ES 发 exists/getAlias/putAlias——健康期每 5s 一轮零额外开销
+        shipper.aliasReadyMonth = "conversation-" + java.time.LocalDate.now().format(ArchiveShipper.MONTH_FORMAT);
+        Path active = dir.resolve("archive.jsonl");
+        Files.writeString(active, "{\"eventId\":\"01HWTEST000000000000000000000C\"}\n");
+        when(esClient.bulk(any(BulkRequest.class))).thenAnswer(inv ->
+                bulkOk(((BulkRequest) inv.getArgument(0)).operations().size()));
+        shipper.ship();
+        verify(indicesClient, org.mockito.Mockito.never()).exists(any(
+                co.elastic.clients.elasticsearch.indices.ExistsRequest.class));
+        verify(indicesClient, org.mockito.Mockito.never()).putAlias(any(
+                co.elastic.clients.elasticsearch.indices.PutAliasRequest.class));
+        verify(indicesClient, org.mockito.Mockito.never()).getAlias(any(
+                co.elastic.clients.elasticsearch.indices.GetAliasRequest.class));
     }
 
     /** 写冷文件（mtime 拨回 2 分钟前） */
