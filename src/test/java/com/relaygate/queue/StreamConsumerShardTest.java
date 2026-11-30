@@ -330,45 +330,58 @@ class StreamConsumerShardTest {
         org.mockito.Mockito.when(bot.botKey()).thenReturn("demo");
         org.mockito.Mockito.when(botConfigRegistry.getBot(any())).thenReturn(Optional.of(bot));
         org.mockito.Mockito.when(botConfigRegistry.enabledBots()).thenReturn(List.of(bot));
+        // 读线程驻留（flaky 修复 2026-11-30）：reconcile 起的 consumer-demo 虚拟线程首轮 read 即
+        // 驻留到收尾释放。原实现按 100ms 节拍持续打同一 streamOps mock，与主线程并发打桩/调用
+        // pending、claim（Mockito 打桩非线程安全）——高负载下 pending 桩可被并发 read 竞走/丢失，
+        // 扫描拿到默认 null 首页即断 → 假报「孤儿未被接管」（全量 3 跑 1 挂）。驻留后关键段内
+        // mock 无任何并发调用，用例确定性化；读循环本就恒读 null，驻留不损失覆盖
+        CountDownLatch readerParked = new CountDownLatch(1);
+        CountDownLatch releaseReader = new CountDownLatch(1);
         when(streamOps.read(any(Consumer.class), any(StreamReadOptions.class), any(StreamOffset.class)))
                 .thenAnswer(inv -> {
-                    Thread.sleep(100);
+                    readerParked.countDown();
+                    releaseReader.await();   // 驻留整个用例（finally 必释放，无泄漏）
+                    Thread.sleep(50);        // 释放后自限速，防 running=false 生效前热循环
                     return null;
                 });
         consumer.reconcile();
         StreamConsumer.BotLoop live = consumer.loops.get("demo");
         assertTrue(live != null, "reconcile 已建循环");
+        assertTrue(readerParked.await(5, TimeUnit.SECONDS), "读线程已驻留（此后 streamOps 无并发调用）");
 
-        List<org.springframework.data.redis.connection.stream.PendingMessage> firstPage = new ArrayList<>();
-        for (int i = 1; i <= StreamConsumer.READ_COUNT; i++) {   // 满页：全 idle 30s（不可认领）
-            firstPage.add(pm("1-" + i, java.time.Duration.ofSeconds(30)));
+        try {
+            List<org.springframework.data.redis.connection.stream.PendingMessage> firstPage = new ArrayList<>();
+            for (int i = 1; i <= StreamConsumer.READ_COUNT; i++) {   // 满页：全 idle 30s（不可认领）
+                firstPage.add(pm("1-" + i, java.time.Duration.ofSeconds(30)));
+            }
+            when(streamOps.pending(anyString(), anyString(), any(org.springframework.data.domain.Range.class), anyLong()))
+                    .thenAnswer(inv -> {
+                        org.springframework.data.domain.Range<?> range = inv.getArgument(2);
+                        boolean first = range.getLowerBound().getValue().isEmpty();   // unbounded=首页
+                        List<org.springframework.data.redis.connection.stream.PendingMessage> page = first
+                                ? firstPage
+                                : List.of(pm("9-9", java.time.Duration.ofSeconds(60)));   // 翻页：孤儿
+                        return new org.springframework.data.redis.connection.stream.PendingMessages(
+                                StreamConsumer.GROUP, page);
+                    });
+            java.util.List<String> claimedIds = Collections.synchronizedList(new ArrayList<>());
+            when(streamOps.claim(anyString(), anyString(), anyString(), any(java.time.Duration.class),
+                    org.mockito.ArgumentMatchers.<org.springframework.data.redis.connection.stream.RecordId>any()))
+                    .thenAnswer(inv -> {
+                        Object arg = inv.getArgument(4);
+                        Object[] ids = arg instanceof Object[] arr ? arr : new Object[]{arg};
+                        for (Object id : ids) {
+                            claimedIds.add(((org.springframework.data.redis.connection.stream.RecordId) id).getValue());
+                        }
+                        return List.of();
+                    });
+
+            consumer.reclaimOrphanPending();
+            assertEquals(List.of("9-9"), claimedIds, "满页不可认领后继续翻页，高 ID 孤儿被接管（截断饥饿消除）");
+        } finally {
+            releaseReader.countDown();
+            consumer.loops.values().forEach(StreamConsumer.BotLoop::stop);
         }
-        when(streamOps.pending(anyString(), anyString(), any(org.springframework.data.domain.Range.class), anyLong()))
-                .thenAnswer(inv -> {
-                    org.springframework.data.domain.Range<?> range = inv.getArgument(2);
-                    boolean first = range.getLowerBound().getValue().isEmpty();   // unbounded=首页
-                    List<org.springframework.data.redis.connection.stream.PendingMessage> page = first
-                            ? firstPage
-                            : List.of(pm("9-9", java.time.Duration.ofSeconds(60)));   // 翻页：孤儿
-                    return new org.springframework.data.redis.connection.stream.PendingMessages(
-                            StreamConsumer.GROUP, page);
-                });
-        java.util.List<String> claimedIds = Collections.synchronizedList(new ArrayList<>());
-        when(streamOps.claim(anyString(), anyString(), anyString(), any(java.time.Duration.class),
-                org.mockito.ArgumentMatchers.<org.springframework.data.redis.connection.stream.RecordId>any()))
-                .thenAnswer(inv -> {
-                    Object arg = inv.getArgument(4);
-                    Object[] ids = arg instanceof Object[] arr ? arr : new Object[]{arg};
-                    for (Object id : ids) {
-                        claimedIds.add(((org.springframework.data.redis.connection.stream.RecordId) id).getValue());
-                    }
-                    return List.of();
-                });
-
-        consumer.reclaimOrphanPending();
-        assertEquals(List.of("9-9"), claimedIds, "满页不可认领后继续翻页，高 ID 孤儿被接管（截断饥饿消除）");
-
-        consumer.loops.values().forEach(StreamConsumer.BotLoop::stop);
     }
 
     @Test
